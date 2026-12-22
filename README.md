@@ -43,7 +43,7 @@ the records live in separate namespaces ([`examples/kubernetes`](examples/kubern
 namespace: rustflaresync
 resources:
   - namespace.yaml
-  - github.com/darki73/rustflaresync//deploy?ref=v0.1.2
+  - github.com/darki73/rustflaresync//deploy?ref=v0.1.3
 configMapGenerator:   # config.toml with [kubernetes] namespace = "dns-records"
 secretGenerator:      # the Cloudflare token (use a secret manager in production)
 
@@ -80,7 +80,8 @@ example-com   example.com   ["A","AAAA"]  A=203.0.113.7    True    InSync   20s 
 `AddressUnknown`, `AddressNotPublic`, `SourcesDisagree`, `Conflict`, `CredentialsInvalid`, `ProviderError` (not
 ready). `kubectl describe dynrec <name>` shows the events (changes, adoption, reason changes). By default the
 controller watches only its own namespace (`[kubernetes] namespace`, or `all_namespaces = true` with cluster-wide
-permissions).
+permissions). Before watching, it checks its permissions there; if the grant is missing it logs one error naming the
+missing permissions and the fix, stays not ready, and starts by itself once the grant exists.
 
 ## Configuration
 
@@ -124,6 +125,7 @@ Log level via `RUST_LOG` (default `info`).
 | Metric | Meaning |
 |---|---|
 | `rustflaresync_leader` | 1 while this instance holds the Lease |
+| `rustflaresync_permissions_ok` | 1 when the operator may manage DynamicRecords in the watched namespace |
 | `rustflaresync_address{family,state,address}` | 1 = agreed public address; `state`: agreed, not_public, unknown, disputed |
 | `rustflaresync_source_answers_total{source,family}`, `_source_failures_total`, `_source_duration_seconds` | Per address source |
 | `rustflaresync_record_ready{record}` | 1 when the record is in sync and owned |
@@ -132,7 +134,7 @@ Log level via `RUST_LOG` (default `info`).
 | `rustflaresync_token_valid`, `rustflaresync_token_expiry_timestamp_seconds` | Cloudflare token health |
 | `rustflaresync_build_info{version}` | Build version |
 
-Health: `GET /healthz`; ready (watch cache synced): `GET /readyz`.
+Health: `GET /healthz`; ready (permissions present and watch cache synced): `GET /readyz` - when not ready, the body says why.
 
 ## Exit codes
 

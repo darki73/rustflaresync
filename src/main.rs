@@ -7,6 +7,7 @@ use kube::CustomResourceExt;
 use rustflaresync::adapters::address::{Family, HttpAddressSource};
 use rustflaresync::adapters::cloudflare::Cloudflare;
 use rustflaresync::adapters::config::Config;
+use rustflaresync::adapters::kubernetes::access;
 use rustflaresync::adapters::kubernetes::controller::{self, Context};
 use rustflaresync::adapters::kubernetes::crd::DynamicRecord;
 use rustflaresync::adapters::lease::{LeaderFlag, LeaseElector};
@@ -257,16 +258,49 @@ async fn main() -> ExitCode {
     tracing::info!(interval = %humantime::format_duration(config.interval), dry_run = config.dry_run, "started");
     match (&config.kubernetes, client) {
         (Some(k), Some(client)) => {
+            let api_namespace = k
+                .namespace
+                .clone()
+                .unwrap_or_else(|| client.default_namespace().to_string());
             let api: kube::Api<DynamicRecord> = if k.all_namespaces {
                 kube::Api::all(client.clone())
             } else {
-                let ns = k
-                    .namespace
-                    .clone()
-                    .unwrap_or_else(|| client.default_namespace().to_string());
-                tracing::info!(namespace = %ns, "watching DynamicRecords");
-                kube::Api::namespaced(client.clone(), &ns)
+                tracing::info!(namespace = %api_namespace, "watching DynamicRecords");
+                kube::Api::namespaced(client.clone(), &api_namespace)
             };
+            // Start watching only once the operator may: a missing grant gives one clear message instead of a stream
+            // of 403s from the watcher; the check repeats until the grant appears.
+            let scope = if k.all_namespaces {
+                None
+            } else {
+                Some(api_namespace.clone())
+            };
+            let mut wait_rx = shutdown_rx.clone();
+            let mut last: Option<String> = None;
+            loop {
+                match access::missing(&client, scope.as_deref()).await {
+                    Ok(m) if m.is_empty() => {
+                        metrics.set_blocked(None);
+                        if last.is_some() {
+                            tracing::info!("permissions granted, starting the controller");
+                        }
+                        break;
+                    }
+                    Ok(m) => {
+                        let msg = access::explain(scope.as_deref(), &m);
+                        if last.as_deref() != Some(msg.as_str()) {
+                            tracing::error!("{msg}");
+                        }
+                        metrics.set_blocked(Some(msg.clone()));
+                        last = Some(msg);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "permission check failed; retrying"),
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = wait_rx.changed() => return ExitCode::SUCCESS,
+                }
+            }
             let (c, store) = controller::controller(api);
             let ready_store = store.clone();
             let ready_metrics = metrics.clone();

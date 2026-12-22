@@ -74,7 +74,7 @@ pub async fn watch_token<P: DnsProvider, T: Telemetry>(
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
-        match reconciler.provider().verify_token().await {
+        let verified = match reconciler.provider().verify_token().await {
             Ok(s) => {
                 if !s.active {
                     tracing::warn!("the Cloudflare API token is not active");
@@ -82,10 +82,20 @@ pub async fn watch_token<P: DnsProvider, T: Telemetry>(
                 tracing::info!(active = s.active, expires_on = ?s.expires_on, "token verified");
                 telemetry.token(Some(&s));
                 *state.write().unwrap_or_else(|e| e.into_inner()) = Some(s);
+                true
             }
-            Err(e) => tracing::warn!(error = %e, "token could not be verified"),
-        }
-        if sleep_or_shutdown(every, &mut shutdown).await {
+            Err(e) => {
+                tracing::warn!(error = %e, "token could not be verified; retrying in a minute");
+                false
+            }
+        };
+        // A failed check (provider unreachable) is retried soon instead of after the full interval.
+        let wait = if verified {
+            every
+        } else {
+            Duration::from_secs(60).min(every)
+        };
+        if sleep_or_shutdown(wait, &mut shutdown).await {
             return;
         }
     }

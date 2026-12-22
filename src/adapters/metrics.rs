@@ -29,6 +29,8 @@ fn l(pairs: &[(&str, &str)]) -> Labels {
 pub struct Metrics {
     registry: Registry,
     ready: AtomicBool,
+    blocked: Mutex<Option<String>>,
+    permissions_ok: Gauge,
     leader: Gauge,
     address: Family<Labels, Gauge>,
     address_labels: Mutex<HashMap<String, Labels>>,
@@ -48,6 +50,8 @@ impl Metrics {
         let m = Self {
             registry: Registry::default(),
             ready: AtomicBool::new(false),
+            blocked: Mutex::new(None),
+            permissions_ok: Gauge::default(),
             leader: Gauge::default(),
             address: Family::default(),
             address_labels: Mutex::new(HashMap::new()),
@@ -68,6 +72,11 @@ impl Metrics {
             "leader",
             "1 while this instance holds the lease and may write",
             m.leader.clone(),
+        );
+        registry.register(
+            "permissions_ok",
+            "1 when the operator may manage DynamicRecords in the watched namespace (0 = RBAC grant missing)",
+            m.permissions_ok.clone(),
         );
         registry.register(
             "address",
@@ -129,6 +138,25 @@ impl Metrics {
 
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
+            && self
+                .blocked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+    }
+
+    /// Why the operator cannot work (`None` = nothing blocks it). Shown by /readyz.
+    pub fn set_blocked(&self, reason: Option<String>) {
+        self.permissions_ok.set(i64::from(reason.is_none()));
+        *self.blocked.lock().unwrap_or_else(|e| e.into_inner()) = reason;
+    }
+
+    pub fn not_ready_reason(&self) -> String {
+        self.blocked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "starting".into())
     }
 
     fn set_address(&self, family: &str, c: &Consensus) {
@@ -241,9 +269,9 @@ pub fn router(metrics: Arc<Metrics>) -> Router {
                 let m = m2.clone();
                 async move {
                     if m.is_ready() {
-                        (StatusCode::OK, "ready")
+                        (StatusCode::OK, "ready".to_string())
                     } else {
-                        (StatusCode::SERVICE_UNAVAILABLE, "starting")
+                        (StatusCode::SERVICE_UNAVAILABLE, m.not_ready_reason())
                     }
                 }
             }),

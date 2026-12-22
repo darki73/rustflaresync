@@ -4,7 +4,7 @@ kind: Kustomization
 namespace: rustflaresync
 resources:
   - namespace.yaml
-  - github.com/darki73/rustflaresync//deploy?ref=v0.1.2
+  - github.com/darki73/rustflaresync//deploy?ref=v0.1.3
 configMapGenerator:
   - name: rustflaresync-config
     files: [config.toml]
