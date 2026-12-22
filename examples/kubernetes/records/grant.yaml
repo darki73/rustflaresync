@@ -1,0 +1,7 @@
+# Lets the operator manage the DynamicRecords in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rustflaresync-records
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: rustflaresync-records}
+subjects: [{kind: ServiceAccount, name: rustflaresync, namespace: rustflaresync}]

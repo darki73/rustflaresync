@@ -1,0 +1,40 @@
+# Leader election: the operator's own Lease, in the namespace it runs in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rustflaresync-leader-election
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [rustflaresync]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rustflaresync-leader-election
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: rustflaresync-leader-election}
+subjects: [{kind: ServiceAccount, name: rustflaresync}]
+---
+# What the operator needs in a namespace holding DynamicRecords. Bind it there with a RoleBinding to the operator's
+# ServiceAccount (see examples/kubernetes/records-namespace.yaml); a ClusterRoleBinding lets it manage every namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: rustflaresync-records
+rules:
+  - apiGroups: [rustflaresync.darki73.github.io]
+    resources: [dynamicrecords]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [rustflaresync.darki73.github.io]
+    resources: [dynamicrecords/status]
+    verbs: [get, patch]
+  - apiGroups: [rustflaresync.darki73.github.io]
+    resources: [dynamicrecords/finalizers]
+    verbs: [update]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]

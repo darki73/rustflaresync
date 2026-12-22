@@ -1,0 +1,7 @@
+[cloudflare]
+token_file = "/var/run/secrets/rustflaresync/token"
+
+[kubernetes]
+namespace = "dns-records"
+
+[leader_election]

@@ -34,11 +34,27 @@ Keeps Cloudflare DNS records pointed at your current public IP address - as a Ku
 
 ## Kubernetes
 
+Each release is a kustomize base (`deploy/`): the CRD, the operator (2 replicas, leader election), its RBAC, and the
+ClusterRole `rustflaresync-records` that a namespace binds to let the operator manage its records. The operator and
+the records live in separate namespaces ([`examples/kubernetes`](examples/kubernetes)):
+
+```yaml
+# operator/kustomization.yaml - the operator in `rustflaresync`, watching `dns-records`
+namespace: rustflaresync
+resources:
+  - namespace.yaml
+  - github.com/darki73/rustflaresync//deploy?ref=v0.1.1
+configMapGenerator:   # config.toml with [kubernetes] namespace = "dns-records"
+secretGenerator:      # the Cloudflare token (use a secret manager in production)
+
+# records/kustomization.yaml - the records and the grant
+namespace: dns-records
+resources: [namespace.yaml, grant.yaml, dynamicrecord.yaml]
+```
+
 ```sh
-rustflaresync --print-crd > crd.json          # or deploy/crd.json from the release
-kubectl apply -f crd.json
-kubectl apply -f examples/kubernetes/rustflaresync.yaml   # namespace-scoped RBAC, 2 replicas, leader election
-kubectl apply -f examples/kubernetes/dynamicrecord.yaml
+kubectl apply -k examples/kubernetes/operator
+kubectl apply -k examples/kubernetes/records
 ```
 
 ```yaml

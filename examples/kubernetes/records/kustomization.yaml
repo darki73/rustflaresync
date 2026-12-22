@@ -1,0 +1,8 @@
+# The namespace holding the DynamicRecords, the grant that lets the operator in, and the records themselves.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dns-records
+resources:
+  - namespace.yaml
+  - grant.yaml
+  - dynamicrecord.yaml

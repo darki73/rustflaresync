@@ -2,7 +2,6 @@ apiVersion: rustflaresync.darki73.github.io/v1alpha1
 kind: DynamicRecord
 metadata:
   name: example-com
-  namespace: rustflaresync
 spec:
   zone: example.com
   name: example.com

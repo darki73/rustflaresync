@@ -1,50 +1,9 @@
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: rustflaresync
-  namespace: rustflaresync
-automountServiceAccountToken: true
----
-# Everything the controller does, limited to its own namespace.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: rustflaresync
-  namespace: rustflaresync
-rules:
-  - apiGroups: [rustflaresync.darki73.github.io]
-    resources: [dynamicrecords]
-    verbs: [get, list, watch, patch]
-  - apiGroups: [rustflaresync.darki73.github.io]
-    resources: [dynamicrecords/status]
-    verbs: [get, patch]
-  - apiGroups: [rustflaresync.darki73.github.io]
-    resources: [dynamicrecords/finalizers]
-    verbs: [update]
-  - apiGroups: [events.k8s.io]
-    resources: [events]
-    verbs: [create, patch]
-  - apiGroups: [coordination.k8s.io]
-    resources: [leases]
-    verbs: [create]
-  - apiGroups: [coordination.k8s.io]
-    resources: [leases]
-    resourceNames: [rustflaresync]
-    verbs: [get, update]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: rustflaresync
-  namespace: rustflaresync
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: rustflaresync}
-subjects: [{kind: ServiceAccount, name: rustflaresync, namespace: rustflaresync}]
----
+# Expects a ConfigMap `rustflaresync` (key config.toml) and a Secret `rustflaresync-cloudflare` (key token).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: rustflaresync
-  namespace: rustflaresync
+  labels: {app.kubernetes.io/name: rustflaresync}
 spec:
   replicas: 2
   selector:
@@ -62,13 +21,13 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: DoNotSchedule
+          whenUnsatisfiable: ScheduleAnyway
           labelSelector:
             matchLabels: {app.kubernetes.io/name: rustflaresync}
       terminationGracePeriodSeconds: 15
       containers:
         - name: rustflaresync
-          image: ghcr.io/darki73/rustflaresync:v0.1.0
+          image: ghcr.io/darki73/rustflaresync:v0.1.1
           args: [--config, /etc/rustflaresync/config.toml]
           env:
             - name: POD_NAME
@@ -94,3 +53,12 @@ spec:
           configMap: {name: rustflaresync}
         - name: token
           secret: {secretName: rustflaresync-cloudflare}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustflaresync-metrics
+  labels: {app.kubernetes.io/name: rustflaresync}
+spec:
+  selector: {app.kubernetes.io/name: rustflaresync}
+  ports: [{name: metrics, port: 9090, targetPort: metrics}]
