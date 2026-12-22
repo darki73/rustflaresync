@@ -27,7 +27,7 @@ spec:
       terminationGracePeriodSeconds: 15
       containers:
         - name: rustflaresync
-          image: ghcr.io/darki73/rustflaresync:v0.1.3
+          image: ghcr.io/darki73/rustflaresync:v0.1.4
           args: [--config, /etc/rustflaresync/config.toml]
           env:
             - name: POD_NAME

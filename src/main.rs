@@ -256,6 +256,17 @@ async fn main() -> ExitCode {
     ));
 
     tracing::info!(interval = %humantime::format_duration(config.interval), dry_run = config.dry_run, "started");
+
+    // Reconcile only once the address sources have answered: before that every record would read "address
+    // unknown" and flap to not ready on each restart.
+    {
+        let mut first = addr_rx.clone();
+        let mut stop = shutdown_rx.clone();
+        tokio::select! {
+            _ = first.changed() => {}
+            _ = stop.changed() => return ExitCode::SUCCESS,
+        }
+    }
     match (&config.kubernetes, client) {
         (Some(k), Some(client)) => {
             let api_namespace = k
