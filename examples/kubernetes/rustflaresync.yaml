@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rustflaresync
+  namespace: rustflaresync
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rustflaresync-leader-election
+  namespace: rustflaresync
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [rustflaresync]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rustflaresync-leader-election
+  namespace: rustflaresync
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: rustflaresync-leader-election}
+subjects: [{kind: ServiceAccount, name: rustflaresync, namespace: rustflaresync}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustflaresync
+  namespace: rustflaresync
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: rustflaresync}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: rustflaresync}
+    spec:
+      serviceAccountName: rustflaresync
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels: {app.kubernetes.io/name: rustflaresync}
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: rustflaresync
+          image: ghcr.io/darki73/rustflaresync:v0.1.0
+          args: [--config, /etc/rustflaresync/config.toml]
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          ports: [{name: metrics, containerPort: 9090}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: metrics}
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/rustflaresync, readOnly: true}
+            - {name: token, mountPath: /var/run/secrets/rustflaresync, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: rustflaresync}
+        - name: token
+          secret: {secretName: rustflaresync-cloudflare}
