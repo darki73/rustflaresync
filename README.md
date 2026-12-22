@@ -43,7 +43,7 @@ the records live in separate namespaces ([`examples/kubernetes`](examples/kubern
 namespace: rustflaresync
 resources:
   - namespace.yaml
-  - github.com/darki73/rustflaresync//deploy?ref=v0.1.1
+  - github.com/darki73/rustflaresync//deploy?ref=v0.1.2
 configMapGenerator:   # config.toml with [kubernetes] namespace = "dns-records"
 secretGenerator:      # the Cloudflare token (use a secret manager in production)
 

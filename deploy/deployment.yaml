@@ -1,4 +1,4 @@
-# Expects a ConfigMap `rustflaresync` (key config.toml) and a Secret `rustflaresync-cloudflare` (key token).
+# Expects a ConfigMap `rustflaresync-config` (key config.toml) and a Secret `rustflaresync-cloudflare` (key token).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -27,7 +27,7 @@ spec:
       terminationGracePeriodSeconds: 15
       containers:
         - name: rustflaresync
-          image: ghcr.io/darki73/rustflaresync:v0.1.1
+          image: ghcr.io/darki73/rustflaresync:v0.1.2
           args: [--config, /etc/rustflaresync/config.toml]
           env:
             - name: POD_NAME
@@ -50,7 +50,7 @@ spec:
             - {name: token, mountPath: /var/run/secrets/rustflaresync, readOnly: true}
       volumes:
         - name: config
-          configMap: {name: rustflaresync}
+          configMap: {name: rustflaresync-config}
         - name: token
           secret: {secretName: rustflaresync-cloudflare}
 ---

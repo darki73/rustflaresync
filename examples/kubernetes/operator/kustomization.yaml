@@ -4,11 +4,11 @@ kind: Kustomization
 namespace: rustflaresync
 resources:
   - namespace.yaml
-  - github.com/darki73/rustflaresync//deploy?ref=v0.1.1
+  - github.com/darki73/rustflaresync//deploy?ref=v0.1.2
 configMapGenerator:
-  - name: rustflaresync
+  - name: rustflaresync-config
     files: [config.toml]
-    options: {disableNameSuffixHash: true}
+    # a hashed name rolls the pods when the configuration changes
 secretGenerator:
   # Example only: in production, deliver the token with a secret manager instead of a file in Git.
   - name: rustflaresync-cloudflare
