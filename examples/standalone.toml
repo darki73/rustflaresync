@@ -1,0 +1,15 @@
+# Without Kubernetes: records come from this file.
+[cloudflare]
+token_file = "/etc/rustflaresync/token"
+
+[[records]]
+zone = "example.com"
+name = "example.com"
+types = ["A", "AAAA"]
+# Take over the existing record (it has no ownership marker yet).
+adopt = true
+
+[[records]]
+zone = "example.com"
+name = "www.example.com"
+adopt = true

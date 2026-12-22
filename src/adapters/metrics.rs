@@ -1,13 +1,11 @@
-//! Prometheus metrics and health endpoints.
+//! Prometheus metrics, health and readiness endpoints.
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::http::{StatusCode, header};
-use axum::response::IntoResponse;
 use axum::routing::get;
 use prometheus_client::encoding::text::encode;
 use prometheus_client::metrics::counter::Counter;
@@ -15,84 +13,108 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::registry::Registry;
 
-use crate::app::CycleReport;
+use crate::app::{Addresses, RecordOutcome, SourceResult};
 use crate::domain::address::Consensus;
-use crate::ports::Telemetry;
+use crate::ports::{Telemetry, TokenStatus};
 
 type Labels = Vec<(String, String)>;
 
+fn l(pairs: &[(&str, &str)]) -> Labels {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
 pub struct Metrics {
     registry: Registry,
+    ready: AtomicBool,
     leader: Gauge,
-    cycles: Family<Labels, Counter>,
-    changes: Counter,
-    last_success: Gauge<f64, AtomicU64>,
     address: Family<Labels, Gauge>,
     address_labels: Mutex<HashMap<String, Labels>>,
-    skipped: Gauge,
-    failures: Gauge,
+    source_ok: Family<Labels, Counter>,
+    source_failed: Family<Labels, Counter>,
+    source_seconds: Family<Labels, Gauge<f64, AtomicU64>>,
+    record_ready: Family<Labels, Gauge>,
+    record_changes: Family<Labels, Counter>,
+    record_last_sync: Family<Labels, Gauge<f64, AtomicU64>>,
+    token_valid: Gauge,
+    token_expiry: Gauge<f64, AtomicU64>,
 }
 
 impl Metrics {
     pub fn new() -> Self {
         let mut registry = Registry::with_prefix("rustflaresync");
-        let leader = Gauge::default();
-        let cycles = Family::<Labels, Counter>::default();
-        let changes = Counter::default();
-        let last_success = Gauge::<f64, AtomicU64>::default();
-        let address = Family::<Labels, Gauge>::default();
-        let skipped = Gauge::default();
-        let failures = Gauge::default();
+        let m = Self {
+            registry: Registry::default(),
+            ready: AtomicBool::new(false),
+            leader: Gauge::default(),
+            address: Family::default(),
+            address_labels: Mutex::new(HashMap::new()),
+            source_ok: Family::default(),
+            source_failed: Family::default(),
+            source_seconds: Family::default(),
+            record_ready: Family::default(),
+            record_changes: Family::default(),
+            record_last_sync: Family::default(),
+            token_valid: Gauge::default(),
+            token_expiry: Gauge::default(),
+        };
         let info = Family::<Labels, Gauge>::default();
-        info.get_or_create(&vec![("version".into(), env!("CARGO_PKG_VERSION").into())])
+        info.get_or_create(&l(&[("version", env!("CARGO_PKG_VERSION"))]))
             .set(1);
+        registry.register("build_info", "Version of this build", info);
         registry.register(
             "leader",
             "1 while this instance holds the lease and may write",
-            leader.clone(),
+            m.leader.clone(),
         );
         registry.register(
-            "cycles",
-            "Synchronisation cycles run by the leader, by result",
-            cycles.clone(),
+            "address",
+            "Agreed public address per family: 1 = agreed and public; state label: agreed, not_public, unknown, disputed",
+            m.address.clone(),
         );
         registry.register(
-            "changes_applied",
-            "Record changes written to the DNS provider",
-            changes.clone(),
+            "source_answers",
+            "Successful answers per address source",
+            m.source_ok.clone(),
         );
         registry.register(
-            "last_success_timestamp_seconds",
-            "When a cycle last finished without failures",
-            last_success.clone(),
+            "source_failures",
+            "Failed requests per address source",
+            m.source_failed.clone(),
         );
         registry.register(
-            "address_agreed",
-            "1 when the sources agree on an address for the family (address label)",
-            address.clone(),
+            "source_duration_seconds",
+            "Duration of the last request per address source",
+            m.source_seconds.clone(),
         );
         registry.register(
-            "records_skipped",
-            "Records skipped in the last cycle (address unknown, missing, ambiguous)",
-            skipped.clone(),
+            "record_ready",
+            "1 when the record is in sync and owned",
+            m.record_ready.clone(),
         );
         registry.register(
-            "cycle_failures",
-            "Failures in the last cycle",
-            failures.clone(),
+            "record_changes",
+            "Changes written per record",
+            m.record_changes.clone(),
         );
-        registry.register("build_info", "Version of this build", info);
-        Self {
-            registry,
-            leader,
-            cycles,
-            changes,
-            last_success,
-            address,
-            address_labels: Mutex::new(HashMap::new()),
-            skipped,
-            failures,
-        }
+        registry.register(
+            "record_last_sync_timestamp_seconds",
+            "Last reconcile without failures per record",
+            m.record_last_sync.clone(),
+        );
+        registry.register(
+            "token_valid",
+            "1 when the Cloudflare token verified as active",
+            m.token_valid.clone(),
+        );
+        registry.register(
+            "token_expiry_timestamp_seconds",
+            "Expiry of the Cloudflare token (absent = no expiry)",
+            m.token_expiry.clone(),
+        );
+        Self { registry, ..m }
     }
 
     pub fn render(&self) -> String {
@@ -101,22 +123,32 @@ impl Metrics {
         out
     }
 
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::SeqCst);
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
     fn set_address(&self, family: &str, c: &Consensus) {
-        let (addr, agreed) = match c {
-            Consensus::Agreed(ip) => (ip.to_string(), 1),
-            _ => (String::new(), 0),
+        let (state, addr, value) = match c {
+            Consensus::Agreed(ip) => ("agreed", ip.to_string(), 1),
+            Consensus::NotPublic(ip, _) => ("not_public", ip.to_string(), 0),
+            Consensus::Unknown { .. } => ("unknown", String::new(), 0),
+            Consensus::Disputed(_) => ("disputed", String::new(), 0),
         };
-        let labels: Labels = vec![("family".into(), family.into()), ("address".into(), addr)];
+        let labels = l(&[("family", family), ("state", state), ("address", &addr)]);
         let mut last = self
             .address_labels
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(previous) = last.insert(family.to_string(), labels.clone()) {
-            if previous != labels {
-                self.address.remove(&previous);
-            }
+        if let Some(previous) = last.insert(family.to_string(), labels.clone())
+            && previous != labels
+        {
+            self.address.remove(&previous);
         }
-        self.address.get_or_create(&labels).set(agreed);
+        self.address.get_or_create(&labels).set(value);
     }
 }
 
@@ -126,37 +158,71 @@ impl Default for Metrics {
     }
 }
 
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 impl Telemetry for Metrics {
-    fn observe(&self, r: &CycleReport) {
-        let result = if r.ok() { "ok" } else { "failed" };
-        self.cycles
-            .get_or_create(&vec![("result".into(), result.into())])
-            .inc();
-        self.changes.inc_by(r.applied as u64);
-        self.skipped.set(r.plan.skipped.len() as i64);
-        self.failures.set(r.failures.len() as i64);
-        self.set_address("ipv4", &r.v4);
-        self.set_address("ipv6", &r.v6);
-        if r.ok() {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            self.last_success.set(now);
+    fn leadership(&self, leader: bool) {
+        self.leader.set(i64::from(leader));
+    }
+
+    fn addresses(&self, a: &Addresses, sources: &[SourceResult]) {
+        self.set_address("ipv4", &a.v4);
+        self.set_address("ipv6", &a.v6);
+        for s in sources {
+            let labels = l(&[("source", &s.name), ("family", s.family)]);
+            match &s.result {
+                Ok(_) => self.source_ok.get_or_create(&labels).inc(),
+                Err(_) => self.source_failed.get_or_create(&labels).inc(),
+            };
+            self.source_seconds.get_or_create(&labels).set(s.seconds);
         }
     }
 
-    fn leadership(&self, leader: bool) {
-        self.leader.set(i64::from(leader));
+    fn record(&self, key: &str, o: &RecordOutcome) {
+        let labels = l(&[("record", key)]);
+        self.record_ready
+            .get_or_create(&labels)
+            .set(i64::from(o.ready()));
+        self.record_changes
+            .get_or_create(&labels)
+            .inc_by(o.applied.len() as u64);
+        if o.failures.is_empty() {
+            self.record_last_sync.get_or_create(&labels).set(now_secs());
+        }
+    }
+
+    fn forget_record(&self, key: &str) {
+        let labels = l(&[("record", key)]);
+        self.record_ready.remove(&labels);
+        self.record_changes.remove(&labels);
+        self.record_last_sync.remove(&labels);
+    }
+
+    fn token(&self, status: Option<&TokenStatus>) {
+        self.token_valid
+            .set(i64::from(status.is_some_and(|s| s.active)));
+        let expiry = status
+            .and_then(|s| s.expires_on.as_deref())
+            .and_then(|e| humantime::parse_rfc3339_weak(e).ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| d.as_secs_f64());
+        self.token_expiry.set(expiry);
     }
 }
 
 pub fn router(metrics: Arc<Metrics>) -> Router {
+    let m1 = metrics.clone();
+    let m2 = metrics;
     Router::new()
         .route(
             "/metrics",
             get(move || {
-                let m = metrics.clone();
+                let m = m1.clone();
                 async move {
                     (
                         [(
@@ -168,45 +234,71 @@ pub fn router(metrics: Arc<Metrics>) -> Router {
                 }
             }),
         )
+        .route("/healthz", get(|| async { (StatusCode::OK, "ok") }))
         .route(
-            "/healthz",
-            get(|| async { (StatusCode::OK, "ok").into_response() }),
+            "/readyz",
+            get(move || {
+                let m = m2.clone();
+                async move {
+                    if m.is_ready() {
+                        (StatusCode::OK, "ready")
+                    } else {
+                        (StatusCode::SERVICE_UNAVAILABLE, "starting")
+                    }
+                }
+            }),
         )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::plan::Plan;
+    use crate::domain::address::AddressClass;
+    use crate::domain::reconcile::{Action, Decision};
+    use crate::domain::record::RecordKind;
 
     #[test]
-    fn report_is_rendered() {
+    fn telemetry_is_rendered() {
         let m = Metrics::new();
         m.leadership(true);
-        m.observe(&CycleReport {
+        let a = Addresses {
             v4: Consensus::Agreed("203.0.113.7".parse().unwrap()),
-            v6: Consensus::Unknown {
-                answered: 0,
-                required: 2,
-            },
-            plan: Plan::default(),
-            applied: 2,
+            v6: Consensus::NotPublic("fd00::1".parse().unwrap(), AddressClass::Private),
+        };
+        let src = [SourceResult {
+            name: "https://a".into(),
+            family: "ipv4",
+            result: Ok("203.0.113.7".parse().unwrap()),
+            seconds: 0.2,
+        }];
+        m.addresses(&a, &src);
+        let o = RecordOutcome {
+            decision: Decision::default(),
+            applied: vec![Action::Create {
+                kind: RecordKind::A,
+                content: "203.0.113.7".into(),
+                proxied: false,
+                ttl: 1,
+            }],
             failures: vec![],
             dry_run: false,
-        });
-        let text = m.render();
-        assert!(text.contains("rustflaresync_leader 1"), "{text}");
-        assert!(
-            text.contains("rustflaresync_changes_applied_total 2"),
-            "{text}"
-        );
-        assert!(
-            text.contains(r#"rustflaresync_address_agreed{family="ipv4",address="203.0.113.7"} 1"#),
-            "{text}"
-        );
-        assert!(
-            text.contains(r#"rustflaresync_cycles_total{result="ok"} 1"#),
-            "{text}"
-        );
+        };
+        m.record("ns/rec", &o);
+        m.token(Some(&TokenStatus {
+            active: true,
+            expires_on: Some("2027-06-01T00:00:00Z".into()),
+        }));
+        let t = m.render();
+        for needle in [
+            "rustflaresync_leader 1",
+            r#"rustflaresync_address{family="ipv4",state="agreed",address="203.0.113.7"} 1"#,
+            r#"rustflaresync_address{family="ipv6",state="not_public",address="fd00::1"} 0"#,
+            r#"rustflaresync_source_answers_total{source="https://a",family="ipv4"} 1"#,
+            r#"rustflaresync_record_ready{record="ns/rec"} 1"#,
+            r#"rustflaresync_record_changes_total{record="ns/rec"} 1"#,
+            "rustflaresync_token_valid 1",
+        ] {
+            assert!(t.contains(needle), "missing {needle} in\n{t}");
+        }
     }
 }

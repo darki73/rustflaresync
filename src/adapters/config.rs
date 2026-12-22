@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::domain::record::{ManagedRecord, RecordKind};
+use crate::domain::record::{DesiredRecord, RecordKind};
 
 pub const DEFAULT_IPV4_SOURCES: &[&str] = &[
     "https://api.ipify.org",
@@ -21,16 +21,25 @@ pub const DEFAULT_IPV6_SOURCES: &[&str] = &[
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(default = "default_interval", with = "humantime_serde_compat")]
+    /// How often every record is reconciled even without changes (drift correction).
+    #[serde(default = "default_interval", with = "duration")]
     pub interval: Duration,
+    /// How often the address sources are asked.
+    #[serde(default = "default_address_interval", with = "duration")]
+    pub address_interval: Duration,
     #[serde(default)]
     pub dry_run: bool,
+    /// Create managed records that do not exist (file records; objects set it per record).
     #[serde(default)]
     pub create_missing: bool,
     #[serde(default = "default_min_agree")]
     pub min_agree: usize,
     pub cloudflare: CloudflareConfig,
+    /// Records from this file (standalone use). In Kubernetes, records are `DynamicRecord` objects instead.
+    #[serde(default)]
     pub records: Vec<RecordConfig>,
+    /// Watch `DynamicRecord` objects (operator mode).
+    pub kubernetes: Option<KubernetesConfig>,
     #[serde(default)]
     pub sources: SourcesConfig,
     pub leader_election: Option<LeaderElectionConfig>,
@@ -57,6 +66,19 @@ pub struct RecordConfig {
     pub name: String,
     #[serde(default = "default_types")]
     pub types: Vec<RecordKind>,
+    /// Take over an existing record that carries no ownership marker.
+    #[serde(default)]
+    pub adopt: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesConfig {
+    /// Namespace to watch; default: the namespace this instance runs in.
+    pub namespace: Option<String>,
+    /// Watch every namespace (needs cluster-wide permissions).
+    #[serde(default)]
+    pub all_namespaces: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,7 +88,7 @@ pub struct SourcesConfig {
     pub ipv4: Vec<String>,
     #[serde(default = "default_ipv6")]
     pub ipv6: Vec<String>,
-    #[serde(default = "default_timeout", with = "humantime_serde_compat")]
+    #[serde(default = "default_timeout", with = "duration")]
     pub timeout: Duration,
 }
 
@@ -83,15 +105,16 @@ impl Default for SourcesConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeaderElectionConfig {
-    pub namespace: String,
+    /// Namespace of the Lease; default: the namespace this instance runs in.
+    pub namespace: Option<String>,
     #[serde(default = "default_lease_name")]
     pub lease_name: String,
     /// Environment variable with this instance's identity (the pod name).
     #[serde(default = "default_identity_env")]
     pub identity_env: String,
-    #[serde(default = "default_lease_duration", with = "humantime_serde_compat")]
+    #[serde(default = "default_lease_duration", with = "duration")]
     pub lease_duration: Duration,
-    #[serde(default = "default_renew_interval", with = "humantime_serde_compat")]
+    #[serde(default = "default_renew_interval", with = "duration")]
     pub renew_interval: Duration,
 }
 
@@ -111,7 +134,10 @@ impl Default for MetricsConfig {
 }
 
 fn default_interval() -> Duration {
-    Duration::from_secs(300)
+    Duration::from_secs(600)
+}
+fn default_address_interval() -> Duration {
+    Duration::from_secs(60)
 }
 fn default_min_agree() -> usize {
     2
@@ -151,7 +177,7 @@ fn default_listen() -> String {
 }
 
 /// `"5m"`, `"30s"`, ... via humantime.
-mod humantime_serde_compat {
+mod duration {
     use std::time::Duration;
 
     use serde::{Deserialize, Deserializer};
@@ -186,8 +212,15 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
-        if self.records.is_empty() {
-            return Err(ConfigError::Invalid("no records configured".into()));
+        if self.records.is_empty() && self.kubernetes.is_none() {
+            return Err(ConfigError::Invalid(
+                "no records: add [[records]] or a [kubernetes] section".into(),
+            ));
+        }
+        if !self.records.is_empty() && self.kubernetes.is_some() {
+            return Err(ConfigError::Invalid(
+                "use either [[records]] or [kubernetes], not both".into(),
+            ));
         }
         if self.min_agree == 0 {
             return Err(ConfigError::Invalid("min_agree must be at least 1".into()));
@@ -211,28 +244,40 @@ impl Config {
                 return Err(ConfigError::Invalid(format!("record {name}: no types")));
             }
         }
-        if let Some(le) = &self.leader_election {
-            if le.renew_interval >= le.lease_duration {
-                return Err(ConfigError::Invalid(
-                    "leader_election.renew_interval must be shorter than lease_duration".into(),
-                ));
-            }
+        if let Some(le) = &self.leader_election
+            && le.renew_interval >= le.lease_duration
+        {
+            return Err(ConfigError::Invalid(
+                "leader_election.renew_interval must be shorter than lease_duration".into(),
+            ));
         }
         Ok(())
     }
 
-    pub fn managed_records(&self) -> Vec<ManagedRecord> {
-        let mut out = Vec::new();
-        for r in &self.records {
-            for kind in &r.types {
-                out.push(ManagedRecord {
+    /// Records from the file, owned as `config/<name>`.
+    pub fn desired_records(&self) -> Vec<DesiredRecord> {
+        self.records
+            .iter()
+            .map(|r| {
+                let name = r.name.trim_end_matches('.').to_string();
+                DesiredRecord {
+                    owner: format!("config/{name}"),
                     zone: r.zone.trim_end_matches('.').to_string(),
-                    name: r.name.trim_end_matches('.').to_string(),
-                    kind: *kind,
-                });
-            }
-        }
-        out
+                    name,
+                    kinds: r.types.clone(),
+                    create_if_missing: self.create_missing,
+                    adopt: r.adopt,
+                }
+            })
+            .collect()
+    }
+
+    pub fn wants_ipv6(&self) -> bool {
+        self.kubernetes.is_some()
+            || self
+                .records
+                .iter()
+                .any(|r| r.types.contains(&RecordKind::AAAA))
     }
 
     /// The API token from the configured file or environment variable (never logged).
@@ -277,24 +322,18 @@ mod tests {
     #[test]
     fn minimal_config_gets_safe_defaults() {
         let c = Config::parse(MINIMAL).unwrap();
-        assert_eq!(c.interval, Duration::from_secs(300));
+        assert_eq!(c.interval, Duration::from_secs(600));
+        assert_eq!(c.address_interval, Duration::from_secs(60));
         assert_eq!(c.min_agree, 2);
         assert!(!c.create_missing && !c.dry_run);
         assert_eq!(c.sources.ipv4.len(), 3);
         assert!(c.leader_election.is_none());
-        let kinds: Vec<_> = c
-            .managed_records()
-            .iter()
-            .map(|r| (r.name.clone(), r.kind))
-            .collect();
-        assert_eq!(
-            kinds,
-            vec![
-                ("example.com".into(), RecordKind::A),
-                ("example.com".into(), RecordKind::AAAA),
-                ("www.example.com".into(), RecordKind::A)
-            ]
-        );
+        let d = c.desired_records();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].owner, "config/example.com");
+        assert_eq!(d[0].kinds, vec![RecordKind::A, RecordKind::AAAA]);
+        assert_eq!(d[1].kinds, vec![RecordKind::A]);
+        assert!(!d[0].adopt);
     }
 
     #[test]
@@ -315,9 +354,8 @@ mod tests {
 
     #[test]
     fn quorum_must_be_reachable() {
-        let bad = format!("min_agree = 4\n{MINIMAL}");
         assert!(
-            Config::parse(&bad)
+            Config::parse(&format!("min_agree = 4\n{MINIMAL}"))
                 .unwrap_err()
                 .to_string()
                 .contains("can never reach")
@@ -325,8 +363,29 @@ mod tests {
     }
 
     #[test]
+    fn kubernetes_mode_needs_no_file_records() {
+        let c = Config::parse("[cloudflare]\ntoken_file = \"/t\"\n[kubernetes]\n").unwrap();
+        assert!(c.kubernetes.is_some() && c.records.is_empty());
+        assert!(
+            Config::parse(&format!("{MINIMAL}\n[kubernetes]\n"))
+                .unwrap_err()
+                .to_string()
+                .contains("not both")
+        );
+        assert!(
+            Config::parse("[cloudflare]\ntoken_file = \"/t\"\n")
+                .unwrap_err()
+                .to_string()
+                .contains("no records")
+        );
+    }
+
+    #[test]
     fn durations_are_human_readable() {
-        let c = Config::parse(&format!("interval = \"90s\"\n{MINIMAL}\n[leader_election]\nnamespace = \"network\"\nlease_duration = \"20s\"\n")).unwrap();
+        let c = Config::parse(&format!(
+            "interval = \"90s\"\n{MINIMAL}\n[leader_election]\nlease_duration = \"20s\"\n"
+        ))
+        .unwrap();
         assert_eq!(c.interval, Duration::from_secs(90));
         assert_eq!(
             c.leader_election.unwrap().lease_duration,

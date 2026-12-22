@@ -1,0 +1,13 @@
+apiVersion: rustflaresync.darki73.github.io/v1alpha1
+kind: DynamicRecord
+metadata:
+  name: example-com
+  namespace: rustflaresync
+spec:
+  zone: example.com
+  name: example.com
+  types: [A, AAAA]
+  # Take over the existing records (they carry no ownership marker yet).
+  adopt: true
+  createIfMissing: false
+  deletionPolicy: Retain

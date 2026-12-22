@@ -1,0 +1,236 @@
+{
+  "apiVersion": "apiextensions.k8s.io/v1",
+  "kind": "CustomResourceDefinition",
+  "metadata": {
+    "name": "dynamicrecords.rustflaresync.darki73.github.io"
+  },
+  "spec": {
+    "group": "rustflaresync.darki73.github.io",
+    "names": {
+      "categories": [
+        "dns"
+      ],
+      "kind": "DynamicRecord",
+      "plural": "dynamicrecords",
+      "shortNames": [
+        "dynrec"
+      ],
+      "singular": "dynamicrecord"
+    },
+    "scope": "Namespaced",
+    "versions": [
+      {
+        "additionalPrinterColumns": [
+          {
+            "jsonPath": ".spec.name",
+            "name": "Record",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".spec.types",
+            "name": "Types",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.address",
+            "name": "Address",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.conditions[?(@.type==\"Ready\")].status",
+            "name": "Ready",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.conditions[?(@.type==\"Ready\")].reason",
+            "name": "Reason",
+            "type": "string"
+          },
+          {
+            "jsonPath": ".status.lastSyncTime",
+            "name": "Synced",
+            "type": "date"
+          },
+          {
+            "jsonPath": ".status.lastChangeTime",
+            "name": "Changed",
+            "type": "date"
+          }
+        ],
+        "name": "v1alpha1",
+        "schema": {
+          "openAPIV3Schema": {
+            "description": "Auto-generated derived type for DynamicRecordSpec via `CustomResource`",
+            "properties": {
+              "spec": {
+                "description": "A DNS name whose A/AAAA records follow the current public address.",
+                "properties": {
+                  "adopt": {
+                    "default": false,
+                    "description": "Take over existing records that carry no ownership marker.",
+                    "type": "boolean"
+                  },
+                  "createIfMissing": {
+                    "default": false,
+                    "description": "Create the records when they do not exist.",
+                    "type": "boolean"
+                  },
+                  "deletionPolicy": {
+                    "default": "Retain",
+                    "description": "What happens to the records when this object is deleted.",
+                    "enum": [
+                      "Retain",
+                      "Delete"
+                    ],
+                    "type": "string"
+                  },
+                  "name": {
+                    "description": "The record name: the zone itself or a name inside it, e.g. `www.example.com`.",
+                    "type": "string"
+                  },
+                  "types": {
+                    "default": [
+                      "A"
+                    ],
+                    "description": "Record types to keep on the public address.",
+                    "items": {
+                      "description": "DNS record types this tool manages.",
+                      "enum": [
+                        "A",
+                        "AAAA"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "zone": {
+                    "description": "The Cloudflare zone, e.g. `example.com`.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "zone"
+                ],
+                "type": "object",
+                "x-kubernetes-validations": [
+                  {
+                    "message": "name must be the zone itself or a name inside the zone",
+                    "rule": "self.name == self.zone || self.name.endsWith('.' + self.zone)"
+                  }
+                ]
+              },
+              "status": {
+                "nullable": true,
+                "properties": {
+                  "address": {
+                    "description": "The addresses the records point to, e.g. `A=203.0.113.7`.",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "conditions": {
+                    "default": [],
+                    "items": {
+                      "description": "A standard Kubernetes-style condition.",
+                      "properties": {
+                        "lastTransitionTime": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "observedGeneration": {
+                          "format": "int64",
+                          "nullable": true,
+                          "type": "integer"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "description": "\"True\", \"False\" or \"Unknown\".",
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "lastTransitionTime",
+                        "message",
+                        "reason",
+                        "status",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
+                  "lastChangeTime": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "lastSyncTime": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "observedGeneration": {
+                    "format": "int64",
+                    "nullable": true,
+                    "type": "integer"
+                  },
+                  "records": {
+                    "default": [],
+                    "description": "Per record type: what was found and done.",
+                    "items": {
+                      "properties": {
+                        "content": {
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "message": {
+                          "nullable": true,
+                          "type": "string"
+                        },
+                        "state": {
+                          "description": "InSync, Changed, Created, Adopted, AddressUnknown, Missing, Ambiguous or NotOwned.",
+                          "type": "string"
+                        },
+                        "type": {
+                          "description": "DNS record types this tool manages.",
+                          "enum": [
+                            "A",
+                            "AAAA"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "state",
+                        "type"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "required": [
+              "spec"
+            ],
+            "title": "DynamicRecord",
+            "type": "object"
+          }
+        },
+        "served": true,
+        "storage": true,
+        "subresources": {
+          "status": {}
+        }
+      }
+    ]
+  }
+}

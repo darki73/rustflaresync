@@ -18,6 +18,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: deploy/crd.json is generated from the code
+        run: cargo run --locked -q -- --print-crd | diff - deploy/crd.json
 
   image:
     if: startsWith(github.ref, 'refs/tags/v')

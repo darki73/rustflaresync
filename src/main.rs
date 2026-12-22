@@ -1,22 +1,28 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
+use kube::CustomResourceExt;
 use rustflaresync::adapters::address::{Family, HttpAddressSource};
 use rustflaresync::adapters::cloudflare::Cloudflare;
 use rustflaresync::adapters::config::Config;
+use rustflaresync::adapters::kubernetes::controller::{self, Context};
+use rustflaresync::adapters::kubernetes::crd::DynamicRecord;
 use rustflaresync::adapters::lease::{LeaderFlag, LeaseElector};
 use rustflaresync::adapters::metrics::{Metrics, router};
-use rustflaresync::app::{CycleReport, Settings, Syncer};
-use rustflaresync::ports::{Leadership, Telemetry};
+use rustflaresync::app::{Addresses, Reconciler, observe};
+use rustflaresync::runtime;
 use tokio::sync::watch;
 
-const USAGE: &str = "usage: rustflaresync [--config PATH] [--once] [--check]
+const USAGE: &str = "usage: rustflaresync [--config PATH] [--once] [--check] [--print-crd]
 
   --config PATH  configuration file (default /etc/rustflaresync/config.toml)
-  --once         run one cycle and exit (no leader election, no metrics server)
-  --check        validate the configuration and exit";
+  --once         reconcile the configured records once and exit (standalone mode)
+  --check        validate the configuration and exit
+  --print-crd    print the DynamicRecord CustomResourceDefinition (JSON) and exit";
+
+const TOKEN_CHECK: Duration = Duration::from_secs(6 * 3600);
 
 struct Args {
     config: PathBuf,
@@ -36,6 +42,13 @@ fn parse_args() -> Result<Args, String> {
             "--config" => args.config = it.next().ok_or("--config needs a path")?.into(),
             "--once" => args.once = true,
             "--check" => args.check = true,
+            "--print-crd" => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&DynamicRecord::crd()).expect("CRD serializes")
+                );
+                std::process::exit(0);
+            }
             "--version" => {
                 println!("rustflaresync {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
@@ -50,26 +63,9 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-fn log_report(r: &CycleReport) {
-    tracing::info!(
-        ipv4 = ?r.v4,
-        ipv6 = ?r.v6,
-        changes = r.plan.changes.len(),
-        applied = r.applied,
-        unchanged = r.plan.unchanged.len(),
-        skipped = r.plan.skipped.len(),
-        dry_run = r.dry_run,
-        "cycle finished"
-    );
-    for c in &r.plan.changes {
-        tracing::info!(change = ?c, dry_run = r.dry_run, "change");
-    }
-    for s in &r.plan.skipped {
-        tracing::info!(skip = ?s, "skipped");
-    }
-    for f in &r.failures {
-        tracing::warn!(failure = %f, "failure");
-    }
+fn fail(code: u8, msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("{msg}");
+    ExitCode::from(code)
 }
 
 async fn shutdown_signal(tx: watch::Sender<bool>) {
@@ -88,6 +84,22 @@ async fn shutdown_signal(tx: watch::Sender<bool>) {
     let _ = tx.send(true);
 }
 
+fn sources(config: &Config) -> Result<(Vec<HttpAddressSource>, Vec<HttpAddressSource>), String> {
+    let mk = |urls: &[String], fam| {
+        urls.iter()
+            .map(|u| HttpAddressSource::new(u, fam, config.sources.timeout))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.0)
+    };
+    let v4 = mk(&config.sources.ipv4, Family::V4)?;
+    let v6 = if config.wants_ipv6() {
+        mk(&config.sources.ipv6, Family::V6)?
+    } else {
+        Vec::new()
+    };
+    Ok((v4, v6))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -100,72 +112,55 @@ async fn main() -> ExitCode {
 
     let args = match parse_args() {
         Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(64);
-        }
+        Err(e) => return fail(64, e),
     };
     let config = match Config::load(&args.config) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(78);
-        }
+        Err(e) => return fail(78, e),
     };
-    let records = config.managed_records();
     if args.check {
+        let mode = if config.kubernetes.is_some() {
+            "kubernetes".to_string()
+        } else {
+            format!("{} file records", config.records.len())
+        };
         println!(
-            "configuration OK: {} records, interval {}",
-            records.len(),
+            "configuration OK: {mode}, interval {}",
             humantime::format_duration(config.interval)
         );
         return ExitCode::SUCCESS;
     }
     let token = match config.api_token() {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(78);
-        }
+        Err(e) => return fail(78, e),
     };
-
-    let build = || -> Result<_, rustflaresync::ports::PortError> {
-        let provider = Cloudflare::new(&config.cloudflare.api_base, token.clone())?;
-        let mk = |urls: &[String], fam| {
-            urls.iter()
-                .map(|u| HttpAddressSource::new(u, fam, config.sources.timeout))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let v4 = mk(&config.sources.ipv4, Family::V4)?;
-        let wants_v6 = records
-            .iter()
-            .any(|r| r.kind == rustflaresync::domain::record::RecordKind::AAAA);
-        let v6 = if wants_v6 {
-            mk(&config.sources.ipv6, Family::V6)?
-        } else {
-            Vec::new()
-        };
-        let settings = Settings {
-            records: records.clone(),
-            min_agree: config.min_agree,
-            create_missing: config.create_missing,
-            dry_run: config.dry_run,
-        };
-        Ok(Syncer::new(settings, v4, v6, provider))
+    let provider = match Cloudflare::new(&config.cloudflare.api_base, token) {
+        Ok(p) => p,
+        Err(e) => return fail(70, e),
     };
-    let syncer = match build() {
+    let (v4, v6) = match sources(&config) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(70);
-        }
+        Err(e) => return fail(70, e),
     };
+    let reconciler = Arc::new(Reconciler::new(provider, config.dry_run));
     let metrics = Arc::new(Metrics::new());
 
     if args.once {
-        let r = syncer.cycle().await;
-        log_report(&r);
-        return if r.ok() {
+        if config.kubernetes.is_some() {
+            return fail(
+                64,
+                "--once works with [[records]] from the file, not in kubernetes mode",
+            );
+        }
+        let (a, _) = observe(&v4, &v6, config.min_agree).await;
+        tracing::info!(ipv4 = ?a.v4, ipv6 = ?a.v6, "public address");
+        let mut ok = true;
+        for d in config.desired_records() {
+            let o = reconciler.reconcile(&d, &a).await;
+            tracing::info!(record = %d.owner, states = ?o.decision.states, planned = ?o.decision.actions, applied = o.applied.len(), failures = ?o.failures, dry_run = o.dry_run, "reconciled");
+            ok &= o.ready();
+        }
+        return if ok {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -178,69 +173,137 @@ async fn main() -> ExitCode {
     let listener = match tokio::net::TcpListener::bind(&config.metrics.listen).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("cannot listen on {}: {e}", config.metrics.listen);
-            return ExitCode::from(71);
+            return fail(
+                71,
+                format!("cannot listen on {}: {e}", config.metrics.listen),
+            );
         }
     };
     let mut server_rx = shutdown_rx.clone();
-    let server_metrics = metrics.clone();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router(server_metrics))
+    let server = tokio::spawn(
+        axum::serve(listener, router(metrics.clone()))
             .with_graceful_shutdown(async move {
                 let _ = server_rx.changed().await;
             })
-            .await;
-    });
-    let (flag, elector) = match &config.leader_election {
-        Some(le) => {
+            .into_future(),
+    );
+
+    let client = if config.kubernetes.is_some() || config.leader_election.is_some() {
+        match kube::Client::try_default().await {
+            Ok(c) => Some(c),
+            Err(e) => return fail(70, format!("kubernetes client: {e}")),
+        }
+    } else {
+        None
+    };
+
+    let (flag, elector) = match (&config.leader_election, &client) {
+        (Some(le), Some(client)) => {
             let identity = std::env::var(&le.identity_env).unwrap_or_default();
             if identity.is_empty() {
-                eprintln!(
-                    "leader election needs this instance's identity in ${}",
-                    le.identity_env
+                return fail(
+                    78,
+                    format!(
+                        "leader election needs this instance's identity in ${}",
+                        le.identity_env
+                    ),
                 );
-                return ExitCode::from(78);
             }
-            let client = match kube::Client::try_default().await {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("kubernetes client: {e}");
-                    return ExitCode::from(70);
-                }
-            };
-            let elector = LeaseElector::new(
-                client,
-                &le.namespace,
+            let ns = le
+                .namespace
+                .clone()
+                .unwrap_or_else(|| client.default_namespace().to_string());
+            let e = LeaseElector::new(
+                client.clone(),
+                &ns,
                 &le.lease_name,
                 identity,
                 le.lease_duration,
                 le.renew_interval,
             );
-            let flag = elector.flag();
-            (flag, Some(tokio::spawn(elector.run(shutdown_rx.clone()))))
+            let flag = e.flag();
+            (flag, Some(tokio::spawn(e.run(shutdown_rx.clone()))))
         }
-        None => (LeaderFlag::new(true), None),
+        _ => (LeaderFlag::new(true), None),
     };
 
-    tracing::info!(records = records.len(), interval = %humantime::format_duration(config.interval), dry_run = config.dry_run, "started");
-    let poll = Duration::from_secs(1);
-    let mut last_cycle: Option<Instant> = None;
-    let mut was_leader = false;
-    let mut rx = shutdown_rx.clone();
-    loop {
-        let leader = flag.is_leader();
-        metrics.leadership(leader);
-        let due = last_cycle.is_none_or(|t| t.elapsed() >= config.interval);
-        if leader && (due || !was_leader) {
-            let r = syncer.cycle().await;
-            log_report(&r);
-            metrics.observe(&r);
-            last_cycle = Some(Instant::now());
+    let (addr_tx, addr_rx) = watch::channel(Addresses::unknown());
+    let (trigger_tx, trigger_rx) = watch::channel(0u64);
+    let token_state = Arc::new(RwLock::new(None));
+    tokio::spawn(runtime::watch_addresses(
+        v4,
+        v6,
+        config.min_agree,
+        config.address_interval,
+        addr_tx,
+        trigger_tx.clone(),
+        metrics.clone(),
+        shutdown_rx.clone(),
+    ));
+    tokio::spawn(runtime::watch_token(
+        reconciler.clone(),
+        TOKEN_CHECK,
+        token_state.clone(),
+        metrics.clone(),
+        shutdown_rx.clone(),
+    ));
+    tokio::spawn(runtime::watch_leadership(
+        flag.clone(),
+        metrics.clone(),
+        trigger_tx,
+        shutdown_rx.clone(),
+    ));
+
+    tracing::info!(interval = %humantime::format_duration(config.interval), dry_run = config.dry_run, "started");
+    match (&config.kubernetes, client) {
+        (Some(k), Some(client)) => {
+            let api: kube::Api<DynamicRecord> = if k.all_namespaces {
+                kube::Api::all(client.clone())
+            } else {
+                let ns = k
+                    .namespace
+                    .clone()
+                    .unwrap_or_else(|| client.default_namespace().to_string());
+                tracing::info!(namespace = %ns, "watching DynamicRecords");
+                kube::Api::namespaced(client.clone(), &ns)
+            };
+            let (c, store) = controller::controller(api);
+            let ready_store = store.clone();
+            let ready_metrics = metrics.clone();
+            tokio::spawn(async move {
+                if ready_store.wait_until_ready().await.is_ok() {
+                    ready_metrics.set_ready(true);
+                }
+            });
+            let ctx = Arc::new(Context::new(
+                client,
+                reconciler,
+                addr_rx,
+                flag,
+                metrics.clone(),
+                token_state,
+                store,
+                config.interval,
+            ));
+            let mut stop = shutdown_rx.clone();
+            controller::run(c, ctx, runtime::changes(trigger_rx), async move {
+                let _ = stop.changed().await;
+            })
+            .await;
         }
-        was_leader = leader;
-        tokio::select! {
-            _ = tokio::time::sleep(poll) => {}
-            _ = rx.changed() => break,
+        _ => {
+            metrics.set_ready(true);
+            runtime::standalone(
+                reconciler,
+                config.desired_records(),
+                addr_rx,
+                trigger_rx,
+                config.interval,
+                flag,
+                metrics.clone(),
+                shutdown_rx.clone(),
+            )
+            .await;
         }
     }
     if let Some(e) = elector {

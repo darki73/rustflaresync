@@ -1,69 +1,105 @@
 # rustflaresync
 
-Keeps Cloudflare DNS records pointed at your current public IP address.
+Keeps Cloudflare DNS records pointed at your current public IP address - as a Kubernetes operator (one
+`DynamicRecord` object per name) or as a standalone service with records in a file.
 
 - **Never writes a guess.** The public address is asked from several independent sources; a record is changed only
   when enough of them agree (`min_agree`, default 2). One broken or lying source cannot repoint your domains.
 - **Changes only what is different.** Records are read first and updated only when their content differs. Every other
   attribute (proxied, TTL, comments) is left as it is.
 - **A and AAAA.** Each family is decided on its own. A family without an agreed address is skipped, never deleted.
+- **One object per name.** In Kubernetes every name is a `DynamicRecord` with its own status, conditions and events
+  (`kubectl get dynamicrecords`), so a record's state is visible where it is declared.
+- **Owns only what it should.** Records it manages carry an ownership marker in their Cloudflare comment. Existing
+  records without the marker are taken over only with `adopt: true`; records of another owner are never touched; two
+  objects claiming the same name are reported as a conflict.
+- **Corrects drift.** Every record is reconciled periodically, so changes made in the dashboard are reverted.
+- **Detects carrier-grade NAT.** If the agreed address is not publicly reachable (CGNAT, private), nothing is written
+  and the records say why.
 - **High availability without double writes.** Run several replicas in Kubernetes; a `coordination.k8s.io` Lease
   decides which one writes. A stopping leader releases the Lease so another replica takes over at once.
 - **Observable.** Prometheus metrics and a health endpoint; structured JSON logs.
 - **Small and static.** One binary, rustls with aws-lc-rs (post-quantum key exchange), a distroless image of ~20 MB.
 
-## How a cycle works
+## How it works
 
-1. Ask every IPv4 source (and IPv6 sources when AAAA records are managed) for the public address.
-2. Decide per family: an address wins with at least `min_agree` votes and more votes than any other address.
-   Otherwise the family is *unknown* (too few answers) or *disputed* (sources disagree) and nothing is written for it.
-3. Read the managed records from Cloudflare.
-4. Plan: update records whose content differs, optionally create missing ones (`create_missing`), skip names that have
-   more than one record of the same type.
-5. Apply the plan, or only log it with `dry_run = true`.
+- Every `address_interval` (1 min) all sources are asked; per family an address wins with at least `min_agree` votes
+  and more votes than any other address. Otherwise the family is *unknown*, *disputed* or *not public* and nothing is
+  written for it. When an agreed address changes, every record is reconciled at once.
+- Each record is reconciled on its own: on change of its object, on an address change, and at least every `interval`
+  (10 min). Failures retry with exponential backoff (10 s to 10 min, with jitter) without holding up other records.
+- A reconcile reads the record from Cloudflare and decides per type: in sync, update, create (`createIfMissing`),
+  adopt (`adopt`), or leave alone (missing, several records of one type, owned by someone else).
+- Only the Lease holder writes - to Cloudflare and to the objects' status.
+
+## Kubernetes
+
+```sh
+rustflaresync --print-crd > crd.json          # or deploy/crd.json from the release
+kubectl apply -f crd.json
+kubectl apply -f examples/kubernetes/rustflaresync.yaml   # namespace-scoped RBAC, 2 replicas, leader election
+kubectl apply -f examples/kubernetes/dynamicrecord.yaml
+```
+
+```yaml
+apiVersion: rustflaresync.darki73.github.io/v1alpha1
+kind: DynamicRecord
+metadata: {name: example-com, namespace: rustflaresync}
+spec:
+  zone: example.com
+  name: example.com            # the zone itself or a name inside it (checked by the API server)
+  types: [A, AAAA]
+  adopt: true                  # take over existing records without an ownership marker
+  createIfMissing: false
+  deletionPolicy: Retain       # Retain (default) | Delete: delete the owned records with the object
+```
+
+```
+$ kubectl get dynrec
+NAME          RECORD        TYPES        ADDRESS          READY   REASON   SYNCED   CHANGED
+example-com   example.com   ["A","AAAA"]  A=203.0.113.7    True    InSync   20s      3d
+```
+
+`Ready` reasons: `InSync`, `Updated`, `Created`, `Adopted`, `DryRun` (ready); `NotOwned`, `Missing`, `Ambiguous`,
+`AddressUnknown`, `AddressNotPublic`, `SourcesDisagree`, `Conflict`, `CredentialsInvalid`, `ProviderError` (not
+ready). `kubectl describe dynrec <name>` shows the events (changes, adoption, reason changes). By default the
+controller watches only its own namespace (`[kubernetes] namespace`, or `all_namespaces = true` with cluster-wide
+permissions).
 
 ## Configuration
 
-See [`examples/config.toml`](examples/config.toml). Minimal:
-
-```toml
-[cloudflare]
-token_file = "/var/run/secrets/rustflaresync/token"
-
-[[records]]
-zone = "example.com"
-name = "example.com"
-types = ["A", "AAAA"]
-```
+Kubernetes: [`examples/config.toml`](examples/config.toml). Standalone (records in the file):
+[`examples/standalone.toml`](examples/standalone.toml).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `interval` | `5m` | How often the leader runs a cycle |
+| `interval` | `10m` | Reconcile every record at least this often |
+| `address_interval` | `1m` | How often the address sources are asked |
 | `min_agree` | `2` | Sources that must report the same address |
 | `dry_run` | `false` | Plan and log, write nothing |
-| `create_missing` | `false` | Create managed records that do not exist (new AAAA records copy `proxied` and `ttl` from the A record) |
+| `create_missing` | `false` | Standalone: create records that do not exist (new AAAA records copy `proxied` and `ttl` from the A record) |
 | `cloudflare.token_file` / `cloudflare.token_env` | - / `CLOUDFLARE_API_TOKEN` | Where the API token comes from |
-| `records[].zone`, `.name`, `.types` | types `["A"]` | Records to manage |
+| `kubernetes.namespace`, `.all_namespaces` | own namespace, `false` | Operator mode: where `DynamicRecord` objects are watched |
+| `records[].zone`, `.name`, `.types`, `.adopt` | types `["A"]`, `false` | Standalone mode: records to manage |
 | `sources.ipv4`, `.ipv6`, `.timeout` | ipify, icanhazip, Cloudflare trace; `10s` | Address sources (plain text or `ip=` trace format) |
-| `leader_election.*` | off | `namespace`, `lease_name`, `identity_env` (`POD_NAME`), `lease_duration` (`15s`), `renew_interval` (`5s`) |
+| `leader_election.*` | off | `namespace` (own), `lease_name`, `identity_env` (`POD_NAME`), `lease_duration` (`15s`), `renew_interval` (`5s`) |
 | `metrics.listen` | `0.0.0.0:9090` | Metrics and health endpoint |
 
 ### Cloudflare API token
 
 Create an API token (not the Global API Key) with **Zone - DNS - Edit** and **Zone - Zone - Read**, limited to the
-zones you manage.
+zones you manage. The token is verified at start and every 6 hours; its expiry is exported as a metric.
 
 ## Running
 
 ```sh
-rustflaresync --config config.toml --check   # validate the configuration
-rustflaresync --config config.toml --once    # one cycle, then exit (exit code 1 on failures)
-rustflaresync --config config.toml           # keep running
+rustflaresync --config config.toml --check       # validate the configuration
+rustflaresync --config standalone.toml --once    # reconcile the file's records once (exit 1 if any is not ready)
+rustflaresync --config config.toml               # keep running
+rustflaresync --print-crd                        # the DynamicRecord CRD
 ```
 
-Container: `ghcr.io/darki73/rustflaresync:<version>`. Kubernetes with two replicas and leader election:
-[`examples/kubernetes/rustflaresync.yaml`](examples/kubernetes/rustflaresync.yaml) (the Role allows only the one
-Lease).
+Container: `ghcr.io/darki73/rustflaresync:<version>`.
 
 Log level via `RUST_LOG` (default `info`).
 
@@ -72,19 +108,19 @@ Log level via `RUST_LOG` (default `info`).
 | Metric | Meaning |
 |---|---|
 | `rustflaresync_leader` | 1 while this instance holds the Lease |
-| `rustflaresync_cycles_total{result}` | Cycles by result (`ok`, `failed`) |
-| `rustflaresync_changes_applied_total` | Record changes written |
-| `rustflaresync_last_success_timestamp_seconds` | Last cycle without failures |
-| `rustflaresync_address_agreed{family,address}` | 1 when the sources agree for the family |
-| `rustflaresync_records_skipped` | Records skipped in the last cycle |
-| `rustflaresync_cycle_failures` | Failures in the last cycle |
+| `rustflaresync_address{family,state,address}` | 1 = agreed public address; `state`: agreed, not_public, unknown, disputed |
+| `rustflaresync_source_answers_total{source,family}`, `_source_failures_total`, `_source_duration_seconds` | Per address source |
+| `rustflaresync_record_ready{record}` | 1 when the record is in sync and owned |
+| `rustflaresync_record_changes_total{record}` | Changes written per record |
+| `rustflaresync_record_last_sync_timestamp_seconds{record}` | Last reconcile without failures |
+| `rustflaresync_token_valid`, `rustflaresync_token_expiry_timestamp_seconds` | Cloudflare token health |
 | `rustflaresync_build_info{version}` | Build version |
 
-Health: `GET /healthz`.
+Health: `GET /healthz`; ready (watch cache synced): `GET /readyz`.
 
 ## Exit codes
 
-`0` success · `1` the cycle had failures (`--once`) · `64` bad arguments · `70` startup failure · `71` cannot listen ·
+`0` success · `1` a record is not ready (`--once`) · `64` bad arguments · `70` startup failure · `71` cannot listen ·
 `78` configuration error.
 
 ## Development
@@ -93,8 +129,11 @@ Health: `GET /healthz`.
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-`src/domain` holds the decisions and stays free of I/O (enforced by `tests/architecture.rs`); `src/ports.rs` defines
-what the synchronisation cycle (`src/app.rs`) needs; `src/adapters` implements it.
+`src/domain` holds the decisions (address consensus and classes, per-record decision, conflicts, backoff, lease) and
+stays free of I/O (enforced by `tests/architecture.rs`); `src/ports.rs` defines what the use cases (`src/app.rs`) need;
+`src/adapters` implements it (Cloudflare, address sources, Kubernetes controller and CRD, Lease, metrics, config);
+`src/runtime.rs` holds the long-running loops. `tests/e2e/mock_cloudflare.py` is a stand-in API for end-to-end tests
+(`cloudflare.api_base`). `deploy/crd.json` must equal `rustflaresync --print-crd` (checked in CI).
 
 ## License
 

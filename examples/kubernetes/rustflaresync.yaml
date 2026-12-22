@@ -5,12 +5,25 @@ metadata:
   namespace: rustflaresync
 automountServiceAccountToken: true
 ---
+# Everything the controller does, limited to its own namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: rustflaresync-leader-election
+  name: rustflaresync
   namespace: rustflaresync
 rules:
+  - apiGroups: [rustflaresync.darki73.github.io]
+    resources: [dynamicrecords]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [rustflaresync.darki73.github.io]
+    resources: [dynamicrecords/status]
+    verbs: [get, patch]
+  - apiGroups: [rustflaresync.darki73.github.io]
+    resources: [dynamicrecords/finalizers]
+    verbs: [update]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [create]
@@ -22,9 +35,9 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: rustflaresync-leader-election
+  name: rustflaresync
   namespace: rustflaresync
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: rustflaresync-leader-election}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: rustflaresync}
 subjects: [{kind: ServiceAccount, name: rustflaresync, namespace: rustflaresync}]
 ---
 apiVersion: apps/v1
@@ -62,7 +75,7 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
           ports: [{name: metrics, containerPort: 9090}]
           readinessProbe:
-            httpGet: {path: /healthz, port: metrics}
+            httpGet: {path: /readyz, port: metrics}
           livenessProbe:
             httpGet: {path: /healthz, port: metrics}
             periodSeconds: 30
